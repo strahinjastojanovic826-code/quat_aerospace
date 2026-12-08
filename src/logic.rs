@@ -17,6 +17,8 @@ pub enum QuatError {
     LengthMismatch,
     RingFull,
     RingEmpty,
+    NumericOverflow,
+    NumericUnderflow,
 }
 
 impl Quat {

@@ -178,3 +178,133 @@ impl QuantizedSignal {
         self.precision.eval_scaled(self.state) % (self.precision.denom as i64)
     }
 }
+
+/// Explicit mapping from a pure quaternary symbol (`00`, `01`, `10`, `11`)
+/// to a fixed-point or scaled numeric representation.
+/// Keeps `Quat` strictly as a discrete 2-bit symbol rather than an implicit number.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct QuatSymbolMap {
+    pub q00: i64,
+    pub q01: i64,
+    pub q10: i64,
+    pub q11: i64,
+}
+
+impl QuatSymbolMap {
+    #[inline]
+    pub const fn new(q00: i64, q01: i64, q10: i64, q11: i64) -> Self {
+        Self { q00, q01, q10, q11 }
+    }
+
+    #[inline]
+    pub const fn value_of(self, sym: Quat) -> i64 {
+        match sym {
+            Quat::Q00 => self.q00,
+            Quat::Q01 => self.q01,
+            Quat::Q10 => self.q10,
+            Quat::Q11 => self.q11,
+        }
+    }
+}
+
+impl FixedPoint16 {
+    #[inline]
+    pub fn checked_from_int(v: i16) -> Result<Self, QuatError> {
+        let scaled = (v as i32)
+            .checked_shl(Self::FRAC_BITS as u32)
+            .ok_or(QuatError::NumericOverflow)?;
+        let narrowed = i16::try_from(scaled).map_err(|_| {
+            if scaled > i16::MAX as i32 {
+                QuatError::NumericOverflow
+            } else {
+                QuatError::NumericUnderflow
+            }
+        })?;
+        Ok(Self(narrowed))
+    }
+
+    #[inline]
+    pub fn checked_from_quat_mapped(
+        sym: Quat,
+        map: QuatSymbolMap,
+        step_q8_8: i32,
+        offset_q8_8: i32,
+    ) -> Result<Self, QuatError> {
+        let level = map.value_of(sym);
+        let scaled_step = level
+            .checked_mul(step_q8_8 as i64)
+            .ok_or(QuatError::NumericOverflow)?;
+        let total = scaled_step
+            .checked_add(offset_q8_8 as i64)
+            .ok_or(QuatError::NumericOverflow)?;
+        let narrowed = i16::try_from(total).map_err(|_| {
+            if total > i16::MAX as i64 {
+                QuatError::NumericOverflow
+            } else {
+                QuatError::NumericUnderflow
+            }
+        })?;
+        Ok(Self(narrowed))
+    }
+
+    #[inline]
+    pub fn checked_add(self, rhs: Self) -> Result<Self, QuatError> {
+        let sum = (self.0 as i32) + (rhs.0 as i32);
+        if sum > i16::MAX as i32 {
+            Err(QuatError::NumericOverflow)
+        } else if sum < i16::MIN as i32 {
+            Err(QuatError::NumericUnderflow)
+        } else {
+            Ok(Self(sum as i16))
+        }
+    }
+
+    #[inline]
+    pub fn checked_sub(self, rhs: Self) -> Result<Self, QuatError> {
+        let diff = (self.0 as i32) - (rhs.0 as i32);
+        if diff > i16::MAX as i32 {
+            Err(QuatError::NumericOverflow)
+        } else if diff < i16::MIN as i32 {
+            Err(QuatError::NumericUnderflow)
+        } else {
+            Ok(Self(diff as i16))
+        }
+    }
+
+    #[inline]
+    pub fn checked_mul_q8_8(self, rhs: Self) -> Result<Self, QuatError> {
+        let prod = (self.0 as i32) * (rhs.0 as i32);
+        let shifted = prod >> Self::FRAC_BITS;
+        if shifted > i16::MAX as i32 {
+            Err(QuatError::NumericOverflow)
+        } else if shifted < i16::MIN as i32 {
+            Err(QuatError::NumericUnderflow)
+        } else {
+            Ok(Self(shifted as i16))
+        }
+    }
+}
+
+impl PrecisionScale {
+    #[inline]
+    pub fn checked_eval_mapped(
+        self,
+        sym: Quat,
+        map: QuatSymbolMap,
+    ) -> Result<i64, QuatError> {
+        let level = map.value_of(sym);
+        let step_part = level
+            .checked_mul(self.step_num as i64)
+            .ok_or(QuatError::NumericOverflow)?;
+        (self.offset_num as i64)
+            .checked_add(step_part)
+            .ok_or(QuatError::NumericOverflow)
+    }
+
+    #[inline]
+    pub fn saturating_eval_mapped(self, sym: Quat, map: QuatSymbolMap) -> i64 {
+        let level = map.value_of(sym);
+        let step_part = level.saturating_mul(self.step_num as i64);
+        (self.offset_num as i64).saturating_add(step_part)
+    }
+}

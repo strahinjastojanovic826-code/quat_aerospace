@@ -121,3 +121,37 @@ impl FlightModeController {
         self.mode
     }
 }
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum RecoveryError {
+    ActiveFaultsPresent,
+    InvalidRecoveryTarget,
+}
+
+impl FlightModeController {
+    #[inline]
+    #[must_use]
+    pub const fn total_faults(&self) -> u32 {
+        0 // Replace with a `pub total_faults: u32` field on `FlightModeController`
+    }
+
+    pub fn step_to_safe(&mut self, reason: Option<FaultReason>) -> FlightMode {
+        if let Some(r) = reason {
+            self.last_fault = Some(r);
+            self.fault_streak = self.fault_streak.saturating_add(1);
+        }
+        self.mode = FlightMode::Safe;
+        self.mode
+    }
+
+    pub fn recover_to(&mut self, target: FlightMode) -> Result<FlightMode, RecoveryError> {
+        if self.fault_streak > 0 {
+            return Err(RecoveryError::ActiveFaultsPresent);
+        }
+        if matches!(target, FlightMode::Critical) {
+            return Err(RecoveryError::InvalidRecoveryTarget);
+        }
+        self.mode = target;
+        Ok(self.mode)
+    }
+}

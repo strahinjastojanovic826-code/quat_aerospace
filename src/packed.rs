@@ -121,6 +121,41 @@ impl<'a> PackedQuatBuf<'a> {
             index: 0,
         }
     }
+
+    #[inline]
+    fn clear_unused_tail(&mut self) {
+        let rem = self.len & 0b11;
+        if rem != 0 {
+            let last_idx = self.len >> 2;
+            let used_bits_mask: u8 = (1u8 << (rem * 2)) - 1;
+            self.storage[last_idx] &= used_bits_mask;
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn verify_tail_zeroed(&self) -> bool {
+        let rem = self.len & 0b11;
+        if rem == 0 {
+            return true;
+        }
+        let last_idx = self.len >> 2;
+        let used_bits_mask: u8 = (1u8 << (rem * 2)) - 1;
+        (self.storage[last_idx] & !used_bits_mask) == 0
+    }
+
+    #[must_use]
+    pub fn histogram(&self) -> [usize; 4] {
+        let mut counts = [0usize; 4];
+        for i in 0..self.len {
+            if let Ok(q) = self.get(i) {
+                let idx = (q.bits() & 0b11) as usize;
+                counts[idx] += 1;
+            }
+        }
+        counts
+    }
+
 }
 
 pub struct PackedQuatIter<'a> {
@@ -143,5 +178,87 @@ impl<'a> Iterator for PackedQuatIter<'a> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let rem = self.buf.len().saturating_sub(self.index);
         (rem, Some(rem))
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct PackedQuatWindow {
+    pub offset: usize,
+    pub len: usize,
+}
+
+impl<'a> PackedQuatBuf<'a> {
+    #[must_use]
+    pub fn count_quat(&self, target: Quat) -> usize {
+        let mut count = 0usize;
+        for i in 0..self.len {
+            if let Ok(q) = self.get(i) {
+                if q == target {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    pub fn copy_range(&mut self, src_start: usize, dst_start: usize, count: usize) -> Result<(), QuatError> {
+        let src_end = src_start.checked_add(count).ok_or(QuatError::IndexOutOfBounds)?;
+        let dst_end = dst_start.checked_add(count).ok_or(QuatError::IndexOutOfBounds)?;
+        if src_end > self.len || dst_end > self.len {
+            return Err(QuatError::IndexOutOfBounds);
+        }
+
+        if dst_start <= src_start {
+            for offset in 0..count {
+                let q = self.get(src_start + offset)?;
+                self.set(dst_start + offset, q)?;
+            }
+        } else {
+            for offset in (0..count).rev() {
+                let q = self.get(src_start + offset)?;
+                self.set(dst_start + offset, q)?;
+            }
+        }
+
+        self.clear_unused_tail();
+        Ok(())
+    }
+
+    pub fn xor_into(&self, rhs: &Self, dst: &mut Self) -> Result<(), QuatError> {
+        if self.len != rhs.len || self.len != dst.len {
+            return Err(QuatError::LengthMismatch);
+        }
+
+        for i in 0..self.len {
+            let a = self.get(i)?;
+            let b = rhs.get(i)?;
+            dst.set(i, a.q_xor(b))?;
+        }
+
+        dst.clear_unused_tail();
+        Ok(())
+    }
+
+    pub fn invert_into(&self, dst: &mut Self) -> Result<(), QuatError> {
+        if self.len != dst.len {
+            return Err(QuatError::LengthMismatch);
+        }
+
+        for i in 0..self.len {
+            let q = self.get(i)?;
+            dst.set(i, q.invert())?;
+        }
+
+        dst.clear_unused_tail();
+        Ok(())
+    }
+
+    #[inline]
+    pub fn window(&self, offset: usize, len: usize) -> Result<PackedQuatWindow, QuatError> {
+        let end = offset.checked_add(len).ok_or(QuatError::IndexOutOfBounds)?;
+        if end > self.len {
+            return Err(QuatError::IndexOutOfBounds);
+        }
+        Ok(PackedQuatWindow { offset, len })
     }
 }

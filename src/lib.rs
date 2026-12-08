@@ -6,6 +6,7 @@ pub mod packed;
 pub mod precision;
 pub mod rad_hard;
 pub mod ring;
+pub mod diag;
 
 pub use fsm::{FaultReason, FlightMode, FlightModeController, TransitionError};
 pub use logic::{Quat, QuatError};
@@ -25,6 +26,15 @@ mod tests {
     use core::hint::black_box;
     use std::println;
     use std::time::Instant;
+    use crate::diag::{DeterministicRng, SystemHealthReport};
+use crate::fsm::{FaultReason, FlightMode, FlightModeController, RecoveryError};
+use crate::logic::{Quat, QuatError};
+use crate::packed::PackedQuatBuf;
+use crate::precision::{FixedPoint16, PrecisionScale, QuatSymbolMap};
+use crate::rad_hard::{
+    append_crc16_ccitt, scrub_tmr_bufs_step, tmr_vote_quat_detailed, verify_crc16_ccitt,
+    QuatVoteOutcome, ScrubReport, VoteStatus,
+};
 
     use super::*;
 
@@ -363,6 +373,236 @@ mod tests {
         bench_report(
             "test_12_stress_radiation_seu_storm_and_tmr_scrubbing",
             storm_cycles,
+            start,
+        );
+    }
+
+    // 13. Checked / saturating math, overflow/underflow errors, and QuatSymbolMap
+    #[test]
+    fn test_13_checked_math_and_symbol_map() {
+        let start = Instant::now();
+        let iterations: u64 = 100_000;
+        let map = QuatSymbolMap::new(0, 10, 25, 100);
+        let scale = PrecisionScale::new(500, 250, 1000).unwrap();
+        let mut acc: i64 = 0;
+
+        for i in 0..iterations {
+            let sym = Quat::from_bits_masked(black_box((i & 0b11) as u8));
+            let val = scale.checked_eval_mapped(sym, map).unwrap();
+            let sat = scale.saturating_eval_mapped(sym, map);
+            assert_eq!(val, sat);
+
+            let fp_a = FixedPoint16::checked_from_int(10).unwrap();
+            let fp_b = FixedPoint16::checked_from_int(12).unwrap();
+            let sum = fp_a.checked_add(fp_b).unwrap();
+            let diff = fp_b.checked_sub(fp_a).unwrap();
+            let prod = sum.checked_mul_q8_8(diff).unwrap();
+            acc = acc.wrapping_add(val ^ (prod.raw() as i64));
+        }
+
+        // Explicit overflow/underflow checks without silent truncation
+        let max_fp = FixedPoint16(i16::MAX);
+        let min_fp = FixedPoint16(i16::MIN);
+        let one_fp = FixedPoint16(1);
+        assert_eq!(max_fp.checked_add(one_fp), Err(QuatError::NumericOverflow));
+        assert_eq!(min_fp.checked_sub(one_fp), Err(QuatError::NumericUnderflow));
+        assert_eq!(
+            FixedPoint16::checked_from_int(i16::MAX),
+            Err(QuatError::NumericOverflow)
+        );
+        assert_eq!(
+            FixedPoint16::checked_from_int(i16::MIN),
+            Err(QuatError::NumericUnderflow)
+        );
+
+        let huge_scale = PrecisionScale::new(i32::MAX, i32::MAX, 1).unwrap();
+        assert_eq!(
+            huge_scale.checked_eval_mapped(Quat::Q11, QuatSymbolMap::new(1, 1, 1, i64::MAX)),
+            Err(QuatError::NumericOverflow)
+        );
+
+        black_box(acc);
+        bench_report("test_13_checked_math_and_symbol_map", iterations, start);
+    }
+
+    // 14. PackedQuatBuf tail invariants, histogram, copy_range, and xor/invert ops
+    #[test]
+    fn test_14_packed_buf_tail_histogram_and_block_ops() {
+        let start = Instant::now();
+        let iterations: u64 = 50_000;
+        // 7 quats -> 2 bytes used (4 + 3 quats); top 2 bits of byte 1 must stay zeroed
+        let mut mem_a = [0xFFu8; 4];
+        let mut mem_b = [0xFFu8; 4];
+        let mut mem_dst = [0xFFu8; 4];
+        let mut total_hist: usize = 0;
+
+        for i in 0..iterations {
+            let mut buf_a = PackedQuatBuf::new_zeroed(&mut mem_a, 7).unwrap();
+            let mut buf_b = PackedQuatBuf::new_zeroed(&mut mem_b, 7).unwrap();
+            let mut buf_dst = PackedQuatBuf::new_zeroed(&mut mem_dst, 7).unwrap();
+
+            for idx in 0..7usize {
+                let qa = Quat::from_bits_masked(((i as usize + idx) & 0b11) as u8);
+                let qb = Quat::from_bits_masked((((i as usize) * 3 + idx) & 0b11) as u8);
+                buf_a.set(idx, qa).unwrap();
+                buf_b.set(idx, qb).unwrap();
+            }
+
+            assert!(buf_a.verify_tail_zeroed());
+            assert!(buf_b.verify_tail_zeroed());
+
+            buf_a.copy_range(1, 3, 3).unwrap();
+            assert!(buf_a.verify_tail_zeroed());
+
+            buf_a.xor_into(&buf_b, &mut buf_dst).unwrap();
+            assert!(buf_dst.verify_tail_zeroed());
+
+            let hist = buf_dst.histogram();
+            assert_eq!(hist[0] + hist[1] + hist[2] + hist[3], 7);
+            assert_eq!(hist[2], buf_dst.count_quat(Quat::Q10));
+
+            let mut mem_inv = [0xFFu8; 4];
+            let mut inv_buf = PackedQuatBuf::new_zeroed(&mut mem_inv, 7).unwrap();
+            buf_dst.invert_into(&mut inv_buf).unwrap();
+            assert!(inv_buf.verify_tail_zeroed());
+
+            total_hist = total_hist.wrapping_add(hist[0] ^ hist[3]);
+        }
+
+        black_box(total_hist);
+        bench_report(
+            "test_14_packed_buf_tail_histogram_and_block_ops",
+            iterations,
+            start,
+        );
+    }
+
+    // 15. Advanced rad_hard: detailed TMR vote status, stepped scrub, and CRC16 framing
+    #[test]
+    fn test_15_rad_hard_detailed_vote_step_scrub_and_crc_frame() {
+        let start = Instant::now();
+        let iterations: u64 = 50_000;
+        let mut rep_a = [0xAAu8; 32];
+        let mut rep_b = [0xAAu8; 32];
+        let mut rep_c = [0xAAu8; 32];
+        let payload = [0x10u8, 0x22, 0x34, 0x48, 0x5A, 0x6C];
+        let mut frame = [0u8; 16];
+        let mut verified_count: u64 = 0;
+
+        for i in 0..iterations {
+            let clean = tmr_vote_quat_detailed(Quat::Q01, Quat::Q01, Quat::Q01, Quat::Q00);
+            assert_eq!(
+                clean,
+                QuatVoteOutcome {
+                    value: Quat::Q01,
+                    status: VoteStatus::Clean,
+                }
+            );
+
+            let corrected = tmr_vote_quat_detailed(Quat::Q10, Quat::Q11, Quat::Q10, Quat::Q00);
+            assert_eq!(
+                corrected,
+                QuatVoteOutcome {
+                    value: Quat::Q10,
+                    status: VoteStatus::Corrected,
+                }
+            );
+
+            let conflict = tmr_vote_quat_detailed(Quat::Q00, Quat::Q01, Quat::Q10, Quat::Q11);
+            assert_eq!(
+                conflict,
+                QuatVoteOutcome {
+                    value: Quat::Q11,
+                    status: VoteStatus::UnanimousConflict,
+                }
+            );
+
+            let base_val = ((i & 0xFF) as u8).wrapping_add(1);
+            rep_a.fill(base_val);
+            rep_b.fill(base_val);
+            rep_c.fill(base_val);
+            rep_b[5] ^= 0b01;
+
+            let (r1, next_idx) = scrub_tmr_bufs_step(&mut rep_a, &mut rep_b, &mut rep_c, 0, 16).unwrap();
+            assert_eq!(next_idx, 16);
+            assert_eq!(r1.bytes_checked, 16);
+            assert_eq!(r1.corrected_bytes, 1);
+
+            let (r2, end_idx) =
+                scrub_tmr_bufs_step(&mut rep_a, &mut rep_b, &mut rep_c, next_idx, 16).unwrap();
+            assert_eq!(end_idx, 32);
+            assert_eq!(r2.corrected_bytes, 0);
+            assert_eq!(rep_a, rep_b);
+            assert_eq!(rep_b, rep_c);
+
+            let frame_len = append_crc16_ccitt(&payload, &mut frame).unwrap();
+            assert_eq!(frame_len, payload.len() + 2);
+            if verify_crc16_ccitt(black_box(&frame[..frame_len])) {
+                verified_count += 1;
+            }
+        }
+
+        assert_eq!(verified_count, iterations);
+        bench_report(
+            "test_15_rad_hard_detailed_vote_step_scrub_and_crc_frame",
+            iterations,
+            start,
+        );
+    }
+
+    // 16. FSM recovery & safe step + diag SystemHealthReport and DeterministicRng
+    #[test]
+    fn test_16_fsm_recovery_and_diag_telemetry_rng() {
+        let start = Instant::now();
+        let iterations: u64 = 100_000;
+        let mut rng = DeterministicRng::new(0xDEAD_BEEF_CAFE_BABE);
+        let mut diag_acc: u64 = 0;
+
+        for _ in 0..iterations {
+            let mut fsm = FlightModeController::new(FlightMode::Standby, 2);
+            let _ = fsm.report_fault(FaultReason::WatchdogTimeout);
+            assert_eq!(
+                fsm.recover_to(FlightMode::Nominal),
+                Err(RecoveryError::ActiveFaultsPresent)
+            );
+
+            let safe_mode = fsm.step_to_safe(Some(FaultReason::BusCrcMismatch));
+            assert_eq!(safe_mode, FlightMode::Safe);
+
+            fsm.clear_faults();
+            assert_eq!(
+                fsm.recover_to(FlightMode::Critical),
+                Err(RecoveryError::InvalidRecoveryTarget)
+            );
+            assert_eq!(fsm.recover_to(FlightMode::Nominal).unwrap(), FlightMode::Nominal);
+
+            let q_rand = rng.next_quat();
+            let health = SystemHealthReport {
+                mode: Some(fsm.mode()),
+                fault_streak: fsm.fault_streak(),
+                last_fault: fsm.last_fault(),
+                ring_len: 3,
+                ring_capacity: 16,
+                buf_len: 7,
+                buf_tail_valid: true,
+                last_scrub: ScrubReport {
+                    bytes_checked: 16,
+                    corrected_bytes: 0,
+                    uncorrectable_mismatches: 0,
+                },
+            };
+
+            assert!(!health.has_uncorrectable_scrub_faults());
+            assert_eq!(health.ring_utilization_permille(), 187);
+            diag_acc = diag_acc.wrapping_add(
+                (health.ring_utilization_permille() as u64) ^ (q_rand.bits() as u64),
+            );
+        }
+
+        black_box(diag_acc);
+        bench_report(
+            "test_16_fsm_recovery_and_diag_telemetry_rng",
+            iterations,
             start,
         );
     }
