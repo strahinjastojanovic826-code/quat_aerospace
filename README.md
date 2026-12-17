@@ -161,15 +161,15 @@ Depending on how you organize your workspace or local crate:
 
 ```toml
 [dependencies]
-quat_aerospace = "0.3.0"
+quat_aerospace = "0.3.1"
 ```
 
 ### Basic Usage: Packed Storage, TMR Voting, and Decoupled Precision
 
 ```rust
 use quat_aerospace::{
-    crc16_ccitt, scrub_tmr_bufs, tmr_vote_quat, FixedPoint16, FlightMode, FlightModeController,
-    PackedQuatBuf, Quat, QuatSymbolMap,
+    crc16_ccitt, precision::QuatSymbolMap, scrub_tmr_bufs, tmr_vote_quat, FixedPoint16,
+    FlightMode, FlightModeController, PackedQuatBuf, Quat,
 };
 
 pub fn flight_control_tick() {
@@ -192,7 +192,8 @@ pub fn flight_control_tick() {
     let _command = scale_q8_8.checked_mul_q8_8(gain_q8_8).unwrap();
 
     // Scrub three redundant packed buffers and compute frame CRC-16
-    let mut a = *states.as_bytes();
+    let mut a = [0u8; 4];
+    a.copy_from_slice(states.as_bytes());
     let mut b = a;
     let mut c = a;
     let _scrub = scrub_tmr_bufs(&mut a, &mut b, &mut c).unwrap();
@@ -201,6 +202,10 @@ pub fn flight_control_tick() {
     // Deterministic flight mode management
     let mut fsm = FlightModeController::new(FlightMode::Standby, 3);
     let _ = fsm.step_to(FlightMode::Nominal);
+}
+
+fn main() {
+    flight_control_tick();
 }
 ```
 
@@ -211,7 +216,7 @@ use quat_aerospace::{PackedQuatRing, Quat};
 
 pub fn telemetry_ring_example() {
     // 8 bytes backing => 32 packed quaternary slots (power-of-two byte length)
-    let mut mem = [0u8; 8];
+    let mut mem: [u8; 8] = [0u8; 8];
     let ring = PackedQuatRing::new(&mut mem).unwrap();
 
     ring.push(Quat::Q01).unwrap();
@@ -221,6 +226,11 @@ pub fn telemetry_ring_example() {
     let second = ring.pop().unwrap();
     assert_eq!(first, Quat::Q01);
     assert_eq!(second, Quat::Q11);
+}
+
+fn main() {
+    telemetry_ring_example();
+    println!("telemetry_ring_example ok!");
 }
 ```
 
