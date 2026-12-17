@@ -1,6 +1,6 @@
 [package]
 name = "quat_aerospace"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["Strale <strahinjastojanovic826@gmail.com>"]
 description = "Zero-allocation no_std quaternary logic (00, 01, 10, 11) with 75% packed memory savings, decoupled precision, and radiation-hardened primitives for CubeSats, drones, and flight controllers"
@@ -13,3 +13,16 @@ keywords = ["quaternary", "no-std", "aerospace", "cubesat", "rad-hard"]
 
 [dev-dependencies]
 proptest = "1"
+loom = "0.7"
+
+[features]
+default = []
+loom = []
+
+[lib]
+name = "quat_aerospace"
+path = "src/lib.rs"
+
+[[bin]]
+name = "app"
+path = "bin/app.rs"

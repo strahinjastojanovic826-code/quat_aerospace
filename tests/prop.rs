@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 use std::collections::VecDeque;
 
-use quat_aerospace::fsm::{FaultReason, FlightMode, FlightModeController};
+use quat_aerospace::fsm::{FaultReason, FlightMode, FlightModeController, TransitionError};
 use quat_aerospace::logic::{Quat, QuatError};
 use quat_aerospace::packed::PackedQuatBuf;
 use quat_aerospace::precision::{FixedPoint16, PrecisionScale, QuatSymbolMap};
@@ -245,10 +245,16 @@ proptest! {
                     prop_assert_eq!(mode_after, FlightMode::Safe);
                 }
             } else if matches!(target, FlightMode::Safe) {
-                let m = fsm.step_to(FlightMode::Safe).unwrap();
-                prop_assert_eq!(m, FlightMode::Safe);
-            } else {
-                let _ = fsm.step_to(target);
+              let before = fsm.mode();
+              let res = fsm.step_to(FlightMode::Safe);
+              let diff = FlightMode::Safe.to_quat().bits().abs_diff(before.to_quat().bits());
+                 if diff > 1 {
+              assert!(matches!(res, Err(TransitionError::JumpTooLarge { .. })));
+                      } else {
+              prop_assert_eq!(res, Ok(FlightMode::Safe));
+              prop_assert_eq!(fsm.mode(), FlightMode::Safe);
+              }
+              let _ = fsm.step_to(target);
             }
         }
     }

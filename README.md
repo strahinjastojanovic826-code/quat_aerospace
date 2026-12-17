@@ -21,6 +21,37 @@ Precision and physical scaling are kept **strictly decoupled** from `Quat` logic
   - **Stepped Scrubbing & CRC-16 Framing**: Incremental `scrub_tmr_bufs_step` for bounded-work cycles, `tmr_vote_quat_detailed` with `VoteStatus`, and `append_crc16_ccitt` / `verify_crc16_ccitt` frame helpers.
   - **Flight Mode Recovery & Diagnostics (`diag`)**: `recover_to`, `step_to_safe`, `RecoveryError`, `SystemHealthReport`, and deterministic `DeterministicRng` (`xorshift64*`) for reproducible `no_std` testing.
 
+## Real-Time & Concurrency Simulation App (`bin/app.rs`)
+
+The `app` binary exercises the `quat_aerospace` crate under simulated real-time workloads, deterministic fault injection, and concurrent producer/consumer traffic.
+
+### What It Simulates
+- **Phases (`SimPhase`)**: Cycles through `Nominal`, `FaultBurst`, `CpuOverload`, `RecoveryTlm`, and `CriticalEscalation` to vary CPU burn duration, fault injection, and buffer pressure.
+- **Timing & Jitter (`RtBudget`, `JitterWindow`)**: Tracks per-tick execution time, deadline misses, grace-window violations, headroom/overrun (`ns`), and sliding-window jitter.
+- **Flight Mode FSM (`FlightModeController`)**: Steps modes, records faults (`FaultReason`), attempts recovery, and transitions to `Safe` on critical escalations.
+- **Packed Buffers & SPSC Ring (`PackedQuatBuf`, `PackedQuatRing`)**: Tests 2-bit packed quaternary operations, tail zeroing verification, and single-producer single-consumer concurrent push/pop throughput.
+- **Rad-Hard & Telemetry (`rad_hard`, `precision`, `diag`)**: Runs per-quat and byte-level TMR voting/scrubbing, CRC-8 and CRC-16/CCITT frame checks, fixed-point/gear/quantized conversions, and `SystemHealthReport` summaries (`FULL_RT_SUMMARY`).
+
+### Running the App
+```bash
+cargo run --bin app
+```
+
+## Library Simulation Example (`examples/sim.rs`)
+
+The `sim` example runs a 100-tick deterministic library simulation (`tick=1` through `tick=100`) to show how the core modules work together end to end and prints a `SystemHealthReport` summary at the end.
+
+### What It Demonstrates
+- **Flight Modes & TMR Voting**: Tracks `mode` (`Safe`, `Standby`, `Nominal`, `Critical`), resolved quaternary symbol (`quat`), and vote outcome (`Clean`, `Corrected`, `UnanimousConflict`) per tick.
+- **Fixed-Point & Gear Scaling**: Reports scaled values (`val`, `rem`) and output `pulses` per tick.
+- **Real-Time Budget & Jitter**: Shows whether each tick stayed within budget (`in_budget`), `headroom` in nanoseconds (negative on overrun), and rolling `jitter_avg` in nanoseconds.
+- **Frame Integrity & Edge Probes**: Tracks per-tick `crc_ok`, and concludes with `=== Final Health Report ===` containing `SystemHealthReport`, `ring_utilization_permille`, `has_uncorrectable_scrub_faults`, `dropped_ring_samples`, `crc_failures`, `total_faults`, `applied_cmds`, `last_mode`, `last_fault_streak`, and `edge_probes` (`div_zero`, `fp16_ovf`).
+
+### Running the Example
+```bash
+cargo run --example sim
+```
+
 ## Examples
 
 Run the runnable examples from the repository root:
@@ -71,48 +102,6 @@ If you wish to use `quat_aerospace` in closed-source software, proprietary produ
 
 For commercial licensing inquiries, please contact: `strahinjastojanovic826@gmail.com`
 
-## 📊 Benchmark
-
-| Test Name | Ops | Elapsed | ns/op | What It Verifies |
-| :--- | :---: | :---: | :---: | :--- |
-| `test_01_quat_bit_construction_and_masking` | 100,000 | 4.5583 ms | 45.58 | 2-bit `Quat` construction (`00`, `01`, `10`, `11`), bit masking, and round-trip bit extraction |
-| `test_02_quat_logic_and_saturating_ops` | 100,000 | 6.4052 ms | 64.05 | Quaternary logical operations, involution/identities, and saturating arithmetic bounds |
-| `test_03_packed_buf_75_percent_memory_savings` | 25,000 | 2.7998 ms | 111.99 | Packing 4 quaternaries per `u8` (75% memory reduction vs. unpacked byte storage) |
-| `test_04_decoupled_precision_scale_and_signal` | 100,000 | 6.6635 ms | 66.64 | Keeping pure `Quat` symbols decoupled from `PrecisionScale` and quantized signal evaluation |
-| `test_05_quat_word4_lanes` | 100,000 | 13.5996 ms | 136.00 | Packing and lane-level access across 4 quaternary lanes inside `QuatWord4` (`u8`) |
-| `test_06_fixed_point_16_q8_8_math` | 100,000 | 4.6239 ms | 46.24 | Q8.8 `FixedPoint16` arithmetic, scaling, and boundary behavior |
-| `test_07_quat_word16_and_fixed_point_32` | 50,000 | 5.5087 ms | 110.17 | Multi-quat `QuatWord16` (`u32`, 16 quats) packing and 32-bit fixed-point operations |
-| `test_08_packed_buf_bulk_and_iterator` | 25,000 | 98.2728 ms | 3,930.91 | Bulk buffer operations and iterators over packed quaternaries in `PackedQuatBuf` |
-| `test_09_flight_mode_fsm_and_fault_escalation` | 50,000 | 8.6081 ms | 172.16 | `FlightModeController` transitions, step guards, and fault-streak escalation (`FaultReason`) |
-| `test_10_crc_and_single_quat_tmr_voting` | 50,000 | 53.5448 ms | 1,070.90 | Single-quat TMR voting (`tmr_vote_quat`), CRC-8 ATM, and CRC-16/CCITT checksums |
-| `test_11_stress_lockfree_packed_quat_ring` | 200,000 | 18.6924 ms | 93.46 | High-iteration stress test of `PackedQuatRing` FIFO ordering, capacity, and volatile/atomic ops |
-| `test_12_stress_radiation_seu_storm_and_tmr_scrubbing` | 10,000 | 369.25 ms | 36,925.00 | Simulated SEU fault storm across redundant buffers and full `scrub_tmr_bufs` recovery |
-| `test_13_checked_math_and_symbol_map` | 100,000 | 24.9938 ms | 249.94 | `checked_*` overflow/underflow error paths and `QuatSymbolMap` discrete-to-value mapping |
-| `test_14_packed_buf_tail_histogram_and_block_ops` | 50,000 | 94.9215 ms | 1,898.43 | Tail-bit zeroing (`verify_tail_zeroed`), `histogram`/`count_quat`, and packed block operations |
-| `test_15_rad_hard_detailed_vote_step_scrub_and_crc_frame` | 50,000 | 176.2707 ms | 3,525.41 | Detailed vote status (`VoteStatus`), incremental `scrub_tmr_bufs_step`, and CRC-16 framing |
-| `test_16_fsm_recovery_and_diag_telemetry_rng` | 100,000 | 9.2033 ms | 92.03 | Flight mode recovery (`recover_to` / `RecoveryError`), `SystemHealthReport`, and `DeterministicRng` |
-
-# With release:
-
-| Test Name | Ops | Elapsed | ns/op | What It Verifies |
-| :--- | :---: | :---: | :---: | :--- |
-| `test_01_quat_bit_construction_and_masking` | 100,000 | 34.8 µs | 0.35 | 2-bit `Quat` construction (`00`, `01`, `10`, `11`), bit masking, and round-trip bit extraction |
-| `test_02_quat_logic_and_saturating_ops` | 100,000 | 234.8 µs | 2.35 | Quaternary logical operations, involution/identities, and saturating arithmetic bounds |
-| `test_03_packed_buf_75_percent_memory_savings` | 25,000 | 83.9 µs | 3.36 | Packing 4 quaternaries per `u8` (75% memory reduction vs. unpacked byte storage) |
-| `test_04_decoupled_precision_scale_and_signal` | 100,000 | 86.4 µs | 0.86 | Keeping pure `Quat` symbols decoupled from `PrecisionScale` and quantized signal evaluation |
-| `test_05_quat_word4_lanes` | 100,000 | 4.4 µs | 0.04 | Packing and lane-level access across 4 quaternary lanes inside `QuatWord4` (`u8`) |
-| `test_06_fixed_point_16_q8_8_math` | 100,000 | 76.6 µs | 0.77 | Q8.8 `FixedPoint16` arithmetic, scaling, and boundary behavior |
-| `test_07_quat_word16_and_fixed_point_32` | 50,000 | 91.1 µs | 1.82 | Multi-quat `QuatWord16` (`u32`, 16 quats) packing and 32-bit fixed-point operations |
-| `test_08_packed_buf_bulk_and_iterator` | 25,000 | 1.2628 ms | 50.51 | Bulk buffer operations and iterators over packed quaternaries in `PackedQuatBuf` |
-| `test_09_flight_mode_fsm_and_fault_escalation` | 50,000 | 0 ns | 0.00 | `FlightModeController` transitions, step guards, and fault-streak escalation (`FaultReason`) |
-| `test_10_crc_and_single_quat_tmr_voting` | 50,000 | 840 µs | 16.80 | Single-quat TMR voting (`tmr_vote_quat`), CRC-8 ATM, and CRC-16/CCITT checksums |
-| `test_11_stress_lockfree_packed_quat_ring` | 200,000 | 863.6 µs | 4.32 | High-iteration stress test of `PackedQuatRing` FIFO ordering, capacity, and volatile/atomic ops |
-| `test_12_stress_radiation_seu_storm_and_tmr_scrubbing` | 10,000 | 21.833 ms | 2,183.30 | Simulated SEU fault storm across redundant buffers and full `scrub_tmr_bufs` recovery |
-| `test_13_checked_math_and_symbol_map` | 100,000 | 133.3 µs | 1.33 | `checked_*` overflow/underflow error paths and `QuatSymbolMap` discrete-to-value mapping |
-| `test_14_packed_buf_tail_histogram_and_block_ops` | 50,000 | 2.635 ms | 52.70 | Tail-bit zeroing (`verify_tail_zeroed`), `histogram`/`count_quat`, and packed block operations |
-| `test_15_rad_hard_detailed_vote_step_scrub_and_crc_frame` | 50,000 | 7.7744 ms | 155.49 | Detailed vote status (`VoteStatus`), incremental `scrub_tmr_bufs_step`, and CRC-16 framing |
-| `test_16_fsm_recovery_and_diag_telemetry_rng` | 100,000 | 162.8 µs | 1.63 | Flight mode recovery (`recover_to` / `RecoveryError`), `SystemHealthReport`, and `DeterministicRng` |
-
 ## Project Structure
 
 ```text
@@ -130,11 +119,17 @@ quat_aerospace/
 │   ├── ring.rs
 │   └── diag.rs
 ├── tests/
-│   └── prop_tests.rs
-└── examples/
-    ├── telemetry_and_budget.rs
-    ├── rad_hard_scrub_and_crc.rs
-    └── flight_mode_and_spsc_ring.rs
+│   └── prop.rs
+|   └──concurrency.rs
+|   └──smoke.rs
+|   └──loom.rs
+├── examples/
+|   ├── telemetry_and_budget.rs
+|   ├── rad_hard_scrub_and_crc.rs
+|   └── flight_mode_and_spsc_ring.rs
+|   └── sim.rs
+└── bin/ 
+    └── app.rs
 ```
 
 ### File Responsibilities
@@ -150,10 +145,13 @@ quat_aerospace/
 * `src/fsm.rs` — Deterministic flight mode state machine (`FlightModeController`, `FlightMode`, `FaultReason`), transition guards, fault escalation, and recovery (`recover_to`, `RecoveryError`).
 * `src/ring.rs` — Lock-free single-producer single-consumer (SPSC) ring buffer (`PackedQuatRing`) over packed bytes using atomic indices and volatile per-lane access.
 * `src/diag.rs` — Diagnostics and deterministic testing utilities (`SystemHealthReport`, `DeterministicRng`).
-* `tests/prop_tests.rs` — Property-based (`proptest`) suites verifying packing, math, scrubbing, FSM, and ring buffer invariants.
+* `tests/prop.rs` — Property-based (`proptest`) suites verifying packing, math, scrubbing, FSM, and ring buffer invariants.
 * `examples/telemetry_and_budget.rs` — Practical example covering memory savings, `PackedQuatBuf`, `QuatSymbolMap`, and `checked_*` numeric checks.
 * `examples/rad_hard_scrub_and_crc.rs` — Practical example demonstrating TMR voting, SEU fault injection, stepped scrubbing, and CRC-16/CCITT verification.
 * `examples/flight_mode_and_spsc_ring.rs` — Practical example showing flight mode transitions/recovery, `PackedQuatRing` usage, and `SystemHealthReport` output.
+* `tests/smoke.rs` - End-to-end smoke tests covering packed telemetry serialization, CRC checks, stepped/full TMR scrubbing and voting, SPSC ring buffer and fixed-point math, deterministic RNG, and flight-mode FSM transitions, fault degradation, recovery, and real-time budget/jitter checks.
+* `tests/loom.rs` - Concurrency model tests using `loom` to verify `PackedQuatRing` SPSC FIFO ordering, index wrap-around and capacity invariants, multi-byte and sub-byte lane isolation, error handling (`RingFull`/`RingEmpty`), and deterministic RNG streams across thread interleavings.
+* `tests/concurrency.rs` - Multi-threaded stress and concurrency tests verifying `PackedQuatRing` SPSC FIFO ordering under high contention, deterministic RNG pacing, capacity boundary and `len`/`is_empty`/`is_full` invariants, bounded duration execution, and producer panic safety.
 
 ## Importing and Usage
 
@@ -163,7 +161,7 @@ Depending on how you organize your workspace or local crate:
 
 ```toml
 [dependencies]
-quat_aerospace = "0.2.0"
+quat_aerospace = "0.3.0"
 ```
 
 ### Basic Usage: Packed Storage, TMR Voting, and Decoupled Precision
@@ -226,20 +224,13 @@ pub fn telemetry_ring_example() {
 }
 ```
 
-## Running Tests and Benchmarks
-
-The test suite in `src/lib.rs` includes 12 tests ordered from basic bit operations (`test_01`) to heavy stress tests (`test_11` ring buffer stress and `test_12` radiation SEU storm + TMR scrubbing), each reporting operation count, elapsed time, and `ns_per_op` using `std::time::Instant` and `core::hint::black_box` (no `criterion` dependency required).
-
 Run all tests with benchmark output printed to stdout:
-
-```bash
-cargo test -- --nocapture
-```
 
 ```bash
 cargo test 
 ```
 
+
 ```bash
-cargo test --release -- --nocapture
+cargo test --release 
 ```

@@ -22,10 +22,7 @@ pub use ring::PackedQuatRing;
 #[cfg(test)]
 mod tests {
     extern crate std;
-
     use core::hint::black_box;
-    use std::println;
-    use std::time::Instant;
     use crate::diag::{DeterministicRng, SystemHealthReport};
 use crate::fsm::{FaultReason, FlightMode, FlightModeController, RecoveryError};
 use crate::logic::{Quat, QuatError};
@@ -38,23 +35,9 @@ use crate::rad_hard::{
 
     use super::*;
 
-    fn bench_report(name: &str, ops: u64, start: Instant) {
-        let elapsed = start.elapsed();
-        let total_ns = elapsed.as_nanos();
-        let ns_per_op = if ops > 0 {
-            total_ns as f64 / ops as f64
-        } else {
-            0.0
-        };
-        println!(
-            "[BENCH] {name}: ops={ops}, elapsed={elapsed:?}, ns_per_op={ns_per_op:.2}"
-        );
-    }
-
     // 1. Easiest: basic 2-bit bitmasking and construction
     #[test]
     fn test_01_quat_bit_construction_and_masking() {
-        let start = Instant::now();
         let iterations: u64 = 100_000;
         let mut acc: u8 = 0;
 
@@ -67,13 +50,11 @@ use crate::rad_hard::{
         }
 
         black_box(acc);
-        bench_report("test_01_quat_bit_construction_and_masking", iterations, start);
     }
 
     // 2. Easy: core quaternary logic gates & saturating ops
     #[test]
     fn test_02_quat_logic_and_saturating_ops() {
-        let start = Instant::now();
         let iterations: u64 = 100_000;
         let mut checksum: u8 = 0;
 
@@ -90,13 +71,11 @@ use crate::rad_hard::{
         }
 
         black_box(checksum);
-        bench_report("test_02_quat_logic_and_saturating_ops", iterations, start);
     }
 
     // 3. Easy-Medium: 75% memory savings check (4 quats per byte)
     #[test]
     fn test_03_packed_buf_75_percent_memory_savings() {
-        let start = Instant::now();
         let quat_count = 64usize;
         let mut raw_mem = [0u8; 16]; // 64 quats / 4 = 16 bytes instead of 64 bytes (75% saved)
         let iterations: u64 = 25_000;
@@ -112,14 +91,11 @@ use crate::rad_hard::{
             assert_eq!(buf.get(idx).unwrap(), val);
             black_box(buf.as_bytes());
         }
-
-        bench_report("test_03_packed_buf_75_percent_memory_savings", iterations, start);
     }
 
     // 4. Medium: decoupled PrecisionScale and QuantizedSignal
     #[test]
     fn test_04_decoupled_precision_scale_and_signal() {
-        let start = Instant::now();
         let scale = PrecisionScale::new(-1000, 500, 1000).unwrap();
         let iterations: u64 = 100_000;
         let mut sum: i64 = 0;
@@ -135,13 +111,11 @@ use crate::rad_hard::{
         }
 
         black_box(sum);
-        bench_report("test_04_decoupled_precision_scale_and_signal", iterations, start);
     }
 
     // 5. Medium: QuatWord4 packing and lane access
     #[test]
     fn test_05_quat_word4_lanes() {
-        let start = Instant::now();
         let iterations: u64 = 100_000;
         let mut acc: u8 = 0;
 
@@ -160,13 +134,11 @@ use crate::rad_hard::{
         }
 
         black_box(acc);
-        bench_report("test_05_quat_word4_lanes", iterations, start);
     }
 
     // 6. Medium: FixedPoint16 Q8.8 arithmetic decoupled from Quat
     #[test]
     fn test_06_fixed_point_16_q8_8_math() {
-        let start = Instant::now();
         let iterations: u64 = 100_000;
         let mut acc: i16 = 0;
 
@@ -179,13 +151,11 @@ use crate::rad_hard::{
         }
 
         black_box(acc);
-        bench_report("test_06_fixed_point_16_q8_8_math", iterations, start);
     }
 
     // 7. Medium-High: QuatWord16 (32-bit word of 16 quats) and FixedPoint32 (Q16.16)
     #[test]
     fn test_07_quat_word16_and_fixed_point_32() {
-        let start = Instant::now();
         let iterations: u64 = 50_000;
         let mut acc: i32 = 0;
 
@@ -201,13 +171,11 @@ use crate::rad_hard::{
         }
 
         black_box(acc);
-        bench_report("test_07_quat_word16_and_fixed_point_32", iterations, start);
     }
 
     // 8. Medium-High: bulk pack/unpack and iterator over PackedQuatBuf
     #[test]
     fn test_08_packed_buf_bulk_and_iterator() {
-        let start = Instant::now();
         let mut src = [Quat::Q00; 32];
         for (idx, slot) in src.iter_mut().enumerate() {
             *slot = Quat::from_bits_masked((idx & 0b11) as u8);
@@ -226,14 +194,11 @@ use crate::rad_hard::{
             let iter_sum: u8 = packed.iter().map(|q| q.bits()).sum();
             black_box(iter_sum);
         }
-
-        bench_report("test_08_packed_buf_bulk_and_iterator", iterations, start);
     }
 
     // 9. High: FlightModeController transitions and fault escalation
     #[test]
     fn test_09_flight_mode_fsm_and_fault_escalation() {
-        let start = Instant::now();
         let iterations: u64 = 50_000;
         let mut modes_seen: u8 = 0;
 
@@ -254,13 +219,11 @@ use crate::rad_hard::{
         }
 
         black_box(modes_seen);
-        bench_report("test_09_flight_mode_fsm_and_fault_escalation", iterations, start);
     }
 
     // 10. High: CRC-8, CRC-16, and single-quat TMR voting
     #[test]
     fn test_10_crc_and_single_quat_tmr_voting() {
-        let start = Instant::now();
         let payload = [0xA4u8, 0x19, 0xFF, 0x03, 0x5C, 0x88, 0x11, 0x2A];
         let expected_c8 = crc8_atm(&payload);
         let expected_c16 = crc16_ccitt(&payload);
@@ -277,14 +240,11 @@ use crate::rad_hard::{
             let voted = tmr_vote_quat(consensus, upset, consensus, Quat::Q00);
             assert_eq!(voted, consensus);
         }
-
-        bench_report("test_10_crc_and_single_quat_tmr_voting", iterations, start);
     }
 
     // 11. Stress: lock-free PackedQuatRing wrap-around and full/empty cycles
     #[test]
     fn test_11_stress_lockfree_packed_quat_ring() {
-        let start = Instant::now();
         let mut backing = [0u8; 64]; // 256 quaternary slots in 64 bytes
         let ring = PackedQuatRing::new(&mut backing).unwrap();
         assert_eq!(ring.capacity(), 256);
@@ -309,17 +269,11 @@ use crate::rad_hard::{
         assert!(ring.is_empty());
         black_box(expected_val);
 
-        bench_report(
-            "test_11_stress_lockfree_packed_quat_ring",
-            total_pushes_and_pops,
-            start,
-        );
     }
 
     // 12. Most stressful: heavy radiation SEU storm + per-quat TMR scrubbing + CRC verification
     #[test]
     fn test_12_stress_radiation_seu_storm_and_tmr_scrubbing() {
-        let start = Instant::now();
         const BUF_BYTES: usize = 256; // 1,024 packed quaternaries per replica (3,072 quats across TMR)
         let mut rep_a = [0u8; BUF_BYTES];
         let mut rep_b = [0u8; BUF_BYTES];
@@ -370,17 +324,11 @@ use crate::rad_hard::{
         }
 
         black_box(total_corrected);
-        bench_report(
-            "test_12_stress_radiation_seu_storm_and_tmr_scrubbing",
-            storm_cycles,
-            start,
-        );
     }
 
     // 13. Checked / saturating math, overflow/underflow errors, and QuatSymbolMap
     #[test]
     fn test_13_checked_math_and_symbol_map() {
-        let start = Instant::now();
         let iterations: u64 = 100_000;
         let map = QuatSymbolMap::new(0, 10, 25, 100);
         let scale = PrecisionScale::new(500, 250, 1000).unwrap();
@@ -422,13 +370,11 @@ use crate::rad_hard::{
         );
 
         black_box(acc);
-        bench_report("test_13_checked_math_and_symbol_map", iterations, start);
     }
 
     // 14. PackedQuatBuf tail invariants, histogram, copy_range, and xor/invert ops
     #[test]
     fn test_14_packed_buf_tail_histogram_and_block_ops() {
-        let start = Instant::now();
         let iterations: u64 = 50_000;
         // 7 quats -> 2 bytes used (4 + 3 quats); top 2 bits of byte 1 must stay zeroed
         let mut mem_a = [0xFFu8; 4];
@@ -470,17 +416,11 @@ use crate::rad_hard::{
         }
 
         black_box(total_hist);
-        bench_report(
-            "test_14_packed_buf_tail_histogram_and_block_ops",
-            iterations,
-            start,
-        );
     }
 
     // 15. Advanced rad_hard: detailed TMR vote status, stepped scrub, and CRC16 framing
     #[test]
     fn test_15_rad_hard_detailed_vote_step_scrub_and_crc_frame() {
-        let start = Instant::now();
         let iterations: u64 = 50_000;
         let mut rep_a = [0xAAu8; 32];
         let mut rep_b = [0xAAu8; 32];
@@ -543,17 +483,11 @@ use crate::rad_hard::{
         }
 
         assert_eq!(verified_count, iterations);
-        bench_report(
-            "test_15_rad_hard_detailed_vote_step_scrub_and_crc_frame",
-            iterations,
-            start,
-        );
     }
 
     // 16. FSM recovery & safe step + diag SystemHealthReport and DeterministicRng
     #[test]
     fn test_16_fsm_recovery_and_diag_telemetry_rng() {
-        let start = Instant::now();
         let iterations: u64 = 100_000;
         let mut rng = DeterministicRng::new(0xDEAD_BEEF_CAFE_BABE);
         let mut diag_acc: u64 = 0;
@@ -571,10 +505,10 @@ use crate::rad_hard::{
 
             fsm.clear_faults();
             assert_eq!(
-                fsm.recover_to(FlightMode::Critical),
-                Err(RecoveryError::InvalidRecoveryTarget)
+            fsm.recover_to(FlightMode::Nominal),
+            Err(RecoveryError::InvalidRecoveryTarget)
             );
-            assert_eq!(fsm.recover_to(FlightMode::Nominal).unwrap(), FlightMode::Nominal);
+            assert_eq!(fsm.recover_to(FlightMode::Critical).unwrap(), FlightMode::Critical);
 
             let q_rand = rng.next_quat();
             let health = SystemHealthReport {
@@ -600,10 +534,5 @@ use crate::rad_hard::{
         }
 
         black_box(diag_acc);
-        bench_report(
-            "test_16_fsm_recovery_and_diag_telemetry_rng",
-            iterations,
-            start,
-        );
     }
 }

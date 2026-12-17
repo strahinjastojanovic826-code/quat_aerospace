@@ -44,11 +44,12 @@ pub enum TransitionError {
     JumpTooLarge { from: FlightMode, to: FlightMode },
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlightModeController {
     mode: FlightMode,
     fault_streak: u8,
     max_faults_before_safe: u8,
+    total_faults: u32,
     last_fault: Option<FaultReason>,
 }
 
@@ -62,6 +63,7 @@ impl FlightModeController {
             } else {
                 max_faults_before_safe
             },
+            total_faults: 0,
             last_fault: None,
         }
     }
@@ -81,17 +83,18 @@ impl FlightModeController {
         self.last_fault
     }
 
+    #[inline]
+    #[must_use]
+    pub const fn total_faults(&self) -> u32 {
+        self.total_faults
+    }
+
     pub fn clear_faults(&mut self) {
         self.fault_streak = 0;
         self.last_fault = None;
     }
 
     pub fn step_to(&mut self, target: FlightMode) -> Result<FlightMode, TransitionError> {
-        if matches!(target, FlightMode::Safe) {
-            self.mode = FlightMode::Safe;
-            return Ok(self.mode);
-        }
-
         let cur = self.mode.to_quat().bits();
         let nxt = target.to_quat().bits();
         if nxt.abs_diff(cur) > 1 {
@@ -100,15 +103,14 @@ impl FlightModeController {
                 to: target,
             });
         }
-
         self.mode = target;
         Ok(self.mode)
     }
-
     /// Records a fault and deterministically degrades flight mode when `max_faults_before_safe` is hit.
     pub fn report_fault(&mut self, reason: FaultReason) -> FlightMode {
         self.last_fault = Some(reason);
         self.fault_streak = self.fault_streak.saturating_add(1);
+        self.total_faults = self.total_faults.saturating_add(1);
 
         if self.fault_streak >= self.max_faults_before_safe {
             self.mode = FlightMode::Safe;
@@ -120,25 +122,12 @@ impl FlightModeController {
 
         self.mode
     }
-}
-
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum RecoveryError {
-    ActiveFaultsPresent,
-    InvalidRecoveryTarget,
-}
-
-impl FlightModeController {
-    #[inline]
-    #[must_use]
-    pub const fn total_faults(&self) -> u32 {
-        0 // Replace with a `pub total_faults: u32` field on `FlightModeController`
-    }
 
     pub fn step_to_safe(&mut self, reason: Option<FaultReason>) -> FlightMode {
         if let Some(r) = reason {
             self.last_fault = Some(r);
             self.fault_streak = self.fault_streak.saturating_add(1);
+            self.total_faults = self.total_faults.saturating_add(1);
         }
         self.mode = FlightMode::Safe;
         self.mode
@@ -148,10 +137,17 @@ impl FlightModeController {
         if self.fault_streak > 0 {
             return Err(RecoveryError::ActiveFaultsPresent);
         }
-        if matches!(target, FlightMode::Critical) {
+        if !matches!(target, FlightMode::Critical) {
             return Err(RecoveryError::InvalidRecoveryTarget);
         }
         self.mode = target;
         Ok(self.mode)
     }
+
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum RecoveryError {
+    ActiveFaultsPresent,
+    InvalidRecoveryTarget,
 }

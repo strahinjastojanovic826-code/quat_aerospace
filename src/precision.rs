@@ -308,3 +308,328 @@ impl PrecisionScale {
         (self.offset_num as i64).saturating_add(step_part)
     }
 }
+
+/// Rounding policy for fixed-point division and scaling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundingMode {
+    /// Round toward zero (standard integer truncation).
+    Trunc,
+    /// Round toward negative infinity (`-infinity`).
+    Floor,
+    /// Round to nearest integer, ties away from zero.
+    RoundNearest,
+}
+
+#[inline(always)]
+const fn div_i128_rounded(num: i128, den: i128, mode: RoundingMode) -> i128 {
+    match mode {
+        RoundingMode::Trunc => num / den,
+        RoundingMode::Floor => {
+            let q = num / den;
+            let r = num % den;
+            let opposite_signs = (r < 0 && den > 0) || (r > 0 && den < 0);
+            if r != 0 && opposite_signs {
+                q - 1
+            } else {
+                q
+            }
+        }
+        RoundingMode::RoundNearest => {
+            let q = num / den;
+            let r = num % den;
+            let abs_den = den.unsigned_abs();
+            let twice_abs_r = (r.unsigned_abs()) << 1;
+            if twice_abs_r >= abs_den {
+                if num >= 0 {
+                    q + 1
+                } else {
+                    q - 1
+                }
+            } else {
+                q
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrecisionError {
+    DivisionByZero,
+    Overflow,
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fixed32(pub i64);
+
+impl Fixed32 {
+
+    pub const FRAC_BITS: u8 = 32;
+    pub const ZERO: Self = Self(0);
+
+    #[inline(always)]
+    pub const fn clamp_i128(val: i128) -> Self {
+        if val > i64::MAX as i128 {
+            Self(i64::MAX)
+        } else if val < i64::MIN as i128 {
+            Self(i64::MIN)
+        } else {
+            Self(val as i64)
+        }
+    }
+
+    /// Saturating absolute value (`i64::MIN` saturates to `i64::MAX`).
+    #[inline(always)]
+    pub const fn abs_sat(self) -> Self {
+        if self.0 == i64::MIN {
+            Self(i64::MAX)
+        } else if self.0 < 0 {
+            Self(-self.0)
+        } else {
+            self
+        }
+    }
+
+    /// Maps sign and saturation extremes onto a 4-state quaternary symbol (`Quat`):
+    /// - `Quat::Zero`  -> `0`
+    /// - `Quat::One`   -> positive (`> 0`)
+    /// - `Quat::Two`   -> negative (`< 0`, non-extreme)
+    /// - `Quat::Three` -> extreme / saturated (`i64::MIN` or `i64::MAX`)
+    #[inline(always)]
+pub const fn sign_quat(self) -> Quat {
+    if self.0 == i64::MAX || self.0 == i64::MIN {
+        Quat::Q11
+    } else if self.0 > 0 {
+        Quat::Q01
+    } else if self.0 < 0 {
+        Quat::Q10
+    } else {
+        Quat::Q00
+    }
+}
+
+    /// Applies a symmetric deadband around zero (`|self| <= band => ZERO`).
+    #[inline(always)]
+    pub const fn deadband(self, band: Self) -> Self {
+        let b = band.abs_sat().0;
+        if self.0 > -b && self.0 < b {
+            Self::ZERO
+        } else {
+            self
+        }
+    }
+
+    /// Limits change from `prev` to `self` by at most `max_step` per tick.
+    #[inline(always)]
+    pub const fn rate_limit(self, prev: Self, max_step: Self) -> Self {
+        let step = max_step.abs_sat();
+        let diff = self.0.saturating_sub(prev.0);
+        if diff > step.0 {
+            Self(prev.0.saturating_add(step.0))
+        } else if diff < -step.0 {
+            Self(prev.0.saturating_sub(step.0))
+        } else {
+            self
+        }
+    }
+
+    /// Q32.32 multiplication with configurable rounding mode and saturation.
+    #[inline(always)]
+    pub const fn mul_q32_rounded(self, rhs: Self, mode: RoundingMode) -> Self {
+        let prod = (self.0 as i128) * (rhs.0 as i128);
+        let shift = Self::FRAC_BITS as u32;
+        let den = 1i128 << shift;
+        let scaled = match mode {
+            RoundingMode::Trunc => prod >> shift,
+            _ => div_i128_rounded(prod, den, mode),
+        };
+        Self::clamp_i128(scaled)
+    }
+
+    /// Q32.32 division with configurable rounding mode and zero/overflow protection.
+    #[inline(always)]
+    pub const fn try_div_q32_rounded(
+        self,
+        rhs: Self,
+        mode: RoundingMode,
+    ) -> Result<Self, PrecisionError> {
+        if rhs.0 == 0 {
+            return Err(PrecisionError::DivisionByZero);
+        }
+        let num = (self.0 as i128) << (Self::FRAC_BITS as u32);
+        let q = div_i128_rounded(num, rhs.0 as i128, mode);
+        if q > (i64::MAX as i128) || q < (i64::MIN as i128) {
+            return Err(PrecisionError::Overflow);
+        }
+        Ok(Self(q as i64))
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GearRatio {
+    pub input_pulses: i64,
+    pub output_units_q32: Fixed32,
+}
+
+impl GearRatio {
+
+    #[inline]
+    pub const fn new(input_pulses: i64, output_units_q32: Fixed32) -> Self {
+        Self {
+            input_pulses,
+            output_units_q32,
+        }
+    }
+
+    /// Converts input pulses to `Fixed32` output units with rounding and overflow checks.
+    #[inline(always)]
+    pub const fn try_pulses_to_output(
+        self,
+        pulses: i64,
+        mode: RoundingMode,
+    ) -> Result<Fixed32, PrecisionError> {
+        if self.input_pulses == 0 {
+            return Err(PrecisionError::DivisionByZero);
+        }
+        let num = (self.output_units_q32.0 as i128) * (pulses as i128);
+        let den = self.input_pulses as i128;
+        let out = div_i128_rounded(num, den, mode);
+        if out > (i64::MAX as i128) || out < (i64::MIN as i128) {
+            return Err(PrecisionError::Overflow);
+        }
+        Ok(Fixed32(out as i64))
+    }
+
+    /// Converts `Fixed32` output units to pulses with rounding and overflow checks.
+    #[inline(always)]
+    pub const fn try_output_to_pulses(
+        self,
+        output: Fixed32,
+        mode: RoundingMode,
+    ) -> Result<i64, PrecisionError> {
+        if self.output_units_q32.0 == 0 {
+            return Err(PrecisionError::DivisionByZero);
+        }
+        let num = (output.0 as i128) * (self.input_pulses as i128);
+        let den = self.output_units_q32.0 as i128;
+        let pulses = div_i128_rounded(num, den, mode);
+        if pulses > (i64::MAX as i128) || pulses < (i64::MIN as i128) {
+            return Err(PrecisionError::Overflow);
+        }
+        Ok(pulses as i64)
+    }
+}
+
+/// Fixed-size sliding window for execution time (`ns`) without heap allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JitterWindow<const W: usize> {
+    samples: [u64; W],
+    idx: usize,
+    count: usize,
+    sum_ns: u128,
+}
+
+impl<const W: usize> JitterWindow<W> {
+    pub const fn new() -> Self {
+        Self {
+            samples: [0; W],
+            idx: 0,
+            count: 0,
+            sum_ns: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, sample_ns: u64) {
+        if W == 0 {
+            return;
+        }
+        if self.count == W {
+            let evicted = self.samples[self.idx] as u128;
+            self.sum_ns = self.sum_ns.saturating_sub(evicted);
+        } else {
+            self.count += 1;
+        }
+        self.samples[self.idx] = sample_ns;
+        self.sum_ns = self.sum_ns.saturating_add(sample_ns as u128);
+        self.idx = (self.idx + 1) % W;
+    }
+
+    #[inline(always)]
+    pub fn avg_ns(&self) -> u64 {
+        if W == 0 || self.count == 0 {
+            return 0;
+        }
+        (self.sum_ns / (self.count as u128)) as u64
+    }
+
+    #[inline(always)]
+    pub fn window_jitter_ns(&self) -> u64 {
+        if W == 0 || self.count == 0 {
+            return 0;
+        }
+        let mut min_v = u64::MAX;
+        let mut max_v = 0u64;
+        let mut i = 0usize;
+        while i < self.count {
+            let v = self.samples[i];
+            if v < min_v {
+                min_v = v;
+            }
+            if v > max_v {
+                max_v = v;
+            }
+            i += 1;
+        }
+        max_v.saturating_sub(min_v)
+    }
+}
+
+impl<const W: usize> Default for JitterWindow<W> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RtBudget {
+    pub period_ns: u64,
+}
+
+impl RtBudget {
+
+    #[inline(always)]
+    pub const fn new(period_ns: u64) -> Self {
+        Self { period_ns }
+    }
+
+    #[inline(always)]
+    pub const fn record_tick(&mut self, elapsed_ns: u64) -> bool {
+        elapsed_ns <= self.period_ns
+    }
+
+    /// Returns remaining time budget (`ns`) for a specific execution duration.
+    /// Positive means headroom left; negative means deadline overrun.
+    #[inline(always)]
+    pub const fn headroom_for_ns(&self, exec_ns: u64) -> i128 {
+        (self.period_ns as i128) - (exec_ns as i128)
+    }
+
+    /// Records a tick while also updating a sliding `JitterWindow` and returning
+    /// `true` if `elapsed_ns <= period_ns + grace_ns`.
+    #[inline(always)]
+    pub fn record_tick_with_grace<const W: usize>(
+        &mut self,
+        elapsed_ns: u64,
+        grace_ns: u64,
+        window: &mut JitterWindow<W>,
+    ) -> bool {
+        window.push(elapsed_ns);
+        let on_time = self.record_tick(elapsed_ns);
+        if on_time {
+            true
+        } else {
+            let effective_budget = self.period_ns.saturating_add(grace_ns);
+            elapsed_ns <= effective_budget
+        }
+    }
+}

@@ -120,3 +120,10 @@ impl<'a> PackedQuatRing<'a> {
         Ok(Quat::from_bits_masked(raw))
     }
 }
+
+// SAFETY:
+// Single-Producer Single-Consumer (SPSC) guarantees only one thread calls `push`
+// and only one thread calls `pop`, writing/reading disjoint 2-bit lanes and
+// synchronizing via `head` / `tail` `AtomicUsize` acquire/release operations.
+unsafe impl<'a> Send for PackedQuatRing<'a> {}
+unsafe impl<'a> Sync for PackedQuatRing<'a> {}

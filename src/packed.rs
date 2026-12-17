@@ -123,7 +123,7 @@ impl<'a> PackedQuatBuf<'a> {
     }
 
     #[inline]
-    fn clear_unused_tail(&mut self) {
+    pub fn clear_unused_tail(&mut self) {
         let rem = self.len & 0b11;
         if rem != 0 {
             let last_idx = self.len >> 2;
@@ -192,11 +192,10 @@ impl<'a> PackedQuatBuf<'a> {
     pub fn count_quat(&self, target: Quat) -> usize {
         let mut count = 0usize;
         for i in 0..self.len {
-            if let Ok(q) = self.get(i) {
-                if q == target {
+            if let Ok(q) = self.get(i)
+                && q == target {
                     count += 1;
                 }
-            }
         }
         count
     }

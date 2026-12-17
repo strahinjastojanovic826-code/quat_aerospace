@@ -1,6 +1,6 @@
 use quat_aerospace::diag::{DeterministicRng, SystemHealthReport};
 use quat_aerospace::fsm::{FaultReason, FlightMode, FlightModeController, RecoveryError};
-use quat_aerospace::logic::{Quat, QuatError};
+use quat_aerospace::logic::QuatError;
 use quat_aerospace::rad_hard::ScrubReport;
 use quat_aerospace::ring::PackedQuatRing;
 
@@ -41,14 +41,14 @@ fn main() {
     fsm.clear_faults();
     println!("Faults cleared -> streak={}", fsm.fault_streak());
 
-    match fsm.recover_to(FlightMode::Critical) {
+    match fsm.recover_to(FlightMode::Standby) {
         Err(RecoveryError::InvalidRecoveryTarget) => {
-            println!("Recovery to Critical rejected (expected)");
+            println!("Recovery to Standby rejected (expected)");
         }
         other => println!("Unexpected recovery result: {:?}", other),
     }
 
-    let recovered = fsm.recover_to(FlightMode::Standby).expect("valid recovery target");
+    let recovered = fsm.recover_to(FlightMode::Critical).expect("valid recovery target");
     println!("Recovered to {:?}", recovered);
 
     // SPSC PackedQuatRing demo (4 backing bytes = 16 quaternary slots)
